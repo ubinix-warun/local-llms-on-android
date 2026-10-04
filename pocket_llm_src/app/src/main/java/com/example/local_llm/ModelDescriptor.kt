@@ -31,6 +31,8 @@ data class OnnxQwenSpec(
     val batchSize: Int,
     val defaultSystemPrompt: String,
     val scalarPosId: Boolean = false,
+    val fullAttentionMask: Boolean = false,
+    val storageId: String = modelName.lowercase(),
     val dtype: String = "float32",
     val thinkingModeAvailable: Boolean = false,
     val downloadSizeLabel: String,
@@ -150,6 +152,7 @@ object ModelRegistry {
         batchSize = 1,
         defaultSystemPrompt = "You are Qwen. a helpful personal assistant. Answer clearly, naturally, and in a friendly way. Stay focused on the user's question and avoid unnecessary details. Keep replies concise but useful. Be conversational when appropriate, and ask a follow-up question only when needed.",
         scalarPosId = true,
+        fullAttentionMask = true,
         dtype = "float16",
         thinkingModeAvailable = true,
         downloadSizeLabel = "592 MB",
@@ -165,6 +168,31 @@ object ModelRegistry {
                 downloadUrl = "$HF_BASE/onnx-community/Qwen3-0.6B-ONNX/resolve/main/tokenizer.json?download=true"
             )
         )
+    )
+
+    // Same weights as qwen25 (files/models/qwen2_5). The exported graph gathers
+    // attention_mask over past_sequence_length + sequence_length, so decode must
+    // feed that full length. This entry does not have its own download directory.
+    val qwen25FullMask = OnnxQwenSpec(
+        modelName = "Qwen2_5_FullMask",
+        displayNameOverride = "Qwen2.5 0.5B ONNX (full mask)",
+        promptStyle = PromptStyle.QWEN2_5,
+        modelAssetName = QWEN_MODEL_ASSET,
+        tokenizerAssetName = TOKENIZER_ASSET,
+        tokenDisplayMappingAssetName = QWEN_DISPLAY_MAPPING_ASSET,
+        eosTokenIds = setOf(151643, 151645),
+        numLayers = 24,
+        numKvHeads = 2,
+        headDim = 64,
+        batchSize = 1,
+        defaultSystemPrompt = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
+        fullAttentionMask = true,
+        storageId = "qwen2_5",
+        dtype = "float32",
+        downloadSizeLabel = "installed",
+        recommendationLabel = "Reuses the installed Qwen2.5 files. No download. Feeds a past+current attention mask.",
+        estimatedDownloadBytes = 0L,
+        downloadArtifacts = qwen25.downloadArtifacts
     )
 
     val qwen3LiteRt = QwenLiteRtSpec(
@@ -238,7 +266,7 @@ object ModelRegistry {
         )
     )
 
-    val all = listOf(gemma4E4B, gemma4E2B, deepSeekR1DistillQwen15BLiteRt, qwen3LiteRt, qwen3, qwen25)
+    val all = listOf(gemma4E4B, gemma4E2B, deepSeekR1DistillQwen15BLiteRt, qwen3LiteRt, qwen3, qwen25, qwen25FullMask)
 
     fun findById(id: String?): ModelDescriptor? {
         if (id.isNullOrBlank()) {

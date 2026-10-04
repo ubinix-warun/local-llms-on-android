@@ -251,8 +251,6 @@ class OnnxModel(
         }
         val generated = promptTokens.toMutableList()
 
-        val isQwen3 = config.modelName.contains("qwen3", ignoreCase = true)
-
         // Initialize empty past key/value cache for all layers
         val pastKeyValues = mutableMapOf<String, OnnxTensor>()
         pastKeyValueSpecs.forEach { spec ->
@@ -285,8 +283,9 @@ class OnnxModel(
                 longArrayOf(1, seqLen)
             )
 
-            // Attention mask: Qwen3 requires full attention mask up to current position
-            val attentionTensor = if (isQwen3) {
+            // Graphs that gather attention_mask over past+current (see fullAttentionMask)
+            // reject a decode-step mask of length 1. Position ids stay [1, seqLen].
+            val attentionTensor = if (config.fullAttentionMask) {
                 val attn = LongArray(totalPosition.toInt()) { 1L }
                 OnnxTensor.createTensor(env, LongBuffer.wrap(attn), longArrayOf(1, totalPosition))
             } else {

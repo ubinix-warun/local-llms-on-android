@@ -27,6 +27,7 @@ data class ModelConfig(
     val defaultSystemPrompt: String,             // Fallback system prompt if none is provided
     val roleTokenIds: RoleTokenIds,              // Tokens for prompt structure and role separation
     val scalarPosId: Boolean = false,            // Enables scalar-style position IDs (used by Qwen3)
+    val fullAttentionMask: Boolean = false,      // attention_mask length is past + current, not just this step
     val dtype: String = "float32",               // Data type for tensors: "float32" or "float16"
     val IsThinkingModeAvailable: Boolean = false // Enables toggle for "thinking mode" (Qwen3-specific)
 )

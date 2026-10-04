@@ -139,6 +139,7 @@ class OnnxChatBackend(
             defaultSystemPrompt = defaultSystemPrompt,
             roleTokenIds = roleTokens,
             scalarPosId = scalarPosId,
+            fullAttentionMask = fullAttentionMask,
             dtype = dtype,
             IsThinkingModeAvailable = thinkingModeAvailable
         )

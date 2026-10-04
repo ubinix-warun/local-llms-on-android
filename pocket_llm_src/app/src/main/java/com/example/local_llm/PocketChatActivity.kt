@@ -2349,7 +2349,9 @@ open class PocketChatActivity : AppCompatActivity() {
             }
         }
 
-        val canDeleteDownloadedModel = isDownloaded && !isDownloadingThisModel
+        val canDeleteDownloadedModel = isDownloaded &&
+            !isDownloadingThisModel &&
+            modelFileResolver.managesOwnModelFiles(descriptor)
         deleteButton.visibility = if (canDeleteDownloadedModel) View.VISIBLE else View.GONE
         deleteButton.isEnabled = true
         deleteButton.setOnClickListener {

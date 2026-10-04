@@ -8,7 +8,18 @@ import java.io.FileOutputStream
 class ModelFileResolver(private val context: Context) {
 
     fun getModelDirectory(descriptor: ModelDescriptor): File {
-        return File(context.filesDir, "models/${descriptor.id}").apply { mkdirs() }
+        return File(context.filesDir, "models/${storageDirectoryName(descriptor)}").apply { mkdirs() }
+    }
+
+    private fun storageDirectoryName(descriptor: ModelDescriptor): String {
+        return when (descriptor) {
+            is OnnxQwenSpec -> descriptor.storageId
+            else -> descriptor.id
+        }
+    }
+
+    fun managesOwnModelFiles(descriptor: ModelDescriptor): Boolean {
+        return storageDirectoryName(descriptor) == descriptor.id
     }
 
     fun getDownloadedFile(descriptor: ModelDescriptor, fileName: String): File {
@@ -48,6 +59,10 @@ class ModelFileResolver(private val context: Context) {
     }
 
     fun deleteDownloadedModel(descriptor: ModelDescriptor): Boolean {
+        if (!managesOwnModelFiles(descriptor)) {
+            return false
+        }
+
         val modelDirectory = getModelDirectory(descriptor)
         if (!modelDirectory.exists()) {
             return true
