@@ -13,7 +13,13 @@ class ModelSelectionStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun loadSelectedModel(): ModelDescriptor? {
-        return ModelRegistry.findById(prefs.getString(KEY_SELECTED_MODEL_ID, null))
+        val rawId = prefs.getString(KEY_SELECTED_MODEL_ID, null) ?: return null
+        val descriptor = ModelRegistry.findById(rawId) ?: return null
+        // Rewrite retired aliases (e.g. qwen2_5_fullmask → qwen2_5) so prefs stay current.
+        if (rawId != descriptor.id) {
+            saveSelectedModel(descriptor.id)
+        }
+        return descriptor
     }
 
     fun saveSelectedModel(modelId: String) {
