@@ -2,12 +2,17 @@ package com.example.local_llm
 
 import android.content.Context
 import android.os.SystemClock
+import android.util.Log
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,6 +40,12 @@ class PersistentChatController(
         private const val MATH_MARKDOWN_UPDATE_WORD_STEP = 24
         private const val MATH_MARKDOWN_UPDATE_CHAR_STEP = 180
         private const val MATH_MARKDOWN_UPDATE_MIN_INTERVAL_MS = 650L
+        // Research prototype: drop OrtSession after idle / background to cut RAM.
+        const val IDLE_UNLOAD_DELAY_MS = 60_000L
+        const val BACKGROUND_UNLOAD_DELAY_MS = 10_000L
+        private const val UNLOAD_TAG = "PocketLLM-Unload"
+        private const val MODEL_UNLOADED_STATUS_MESSAGE =
+            "Model unloaded to free RAM. Will reload on next message."
         private val TABLE_SEPARATOR_REGEX = Regex("^\\|?(?:\\s*:?-{3,}:?\\s*\\|)+\\s*:?-{3,}:?\\s*\\|?$")
         private val LATEX_DELIMITER_REGEX = Regex(
             """\\\[|\\\]|\\\(|\\\)|\${'$'}\${'$'}|(?<!\\)\${'$'}(?=\S*[A-Za-z\\_^{}=+\-*/<>])"""
@@ -62,6 +73,8 @@ class PersistentChatController(
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
 
     private var generationJob: Job? = null
+    private var idleUnloadJob: Job? = null
+    private var backgroundUnloadJob: Job? = null
     private var streamingAssistantTurn: ChatTurn? = null
     private var thinkingEnabled = false
     private var liveMarkdownEnabled = false
@@ -78,12 +91,23 @@ class PersistentChatController(
     private var currentThinkingFinishedAtMillis: Long? = null
     private var currentGenerationImageFilePaths: List<String> = emptyList()
 
+    private val appLifecycleObserver = LifecycleEventObserver { _, event ->
+        when (event) {
+            Lifecycle.Event.ON_STOP -> scheduleBackgroundUnload()
+            Lifecycle.Event.ON_START -> cancelBackgroundUnload()
+            else -> Unit
+        }
+    }
+
     init {
         val modelFileResolver = ModelFileResolver(appContext)
         backend = when (modelDescriptor) {
             is OnnxQwenSpec -> OnnxChatBackend(appContext, modelDescriptor, modelFileResolver)
             is GemmaLiteRtSpec -> GemmaLiteRtBackend(appContext, modelDescriptor, modelFileResolver)
             is QwenLiteRtSpec -> QwenLiteRtBackend(appContext, modelDescriptor, modelFileResolver)
+        }
+        if (backend.supportsNativeSessionUnload) {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(appLifecycleObserver)
         }
     }
 
@@ -114,6 +138,7 @@ class PersistentChatController(
                     isLoading = false,
                     isReady = true
                 )
+                scheduleIdleUnload()
             } catch (e: Exception) {
                 publishState(
                     statusMessage = "Error: ${e.message ?: "Unknown error."}",
@@ -251,16 +276,35 @@ class PersistentChatController(
             return false
         }
 
+        cancelIdleUnload()
+        cancelBackgroundUnload()
+
         val generationId = currentGenerationId + 1L
         currentGenerationId = generationId
         startGenerationTimer()
         resetLiveMarkdownState()
         streamingAssistantTurn = ChatTurn(role = ChatRole.ASSISTANT, text = "", isStreaming = true)
-        publishState(statusMessage = "", isGenerating = true)
+        val needsReload = backend.supportsNativeSessionUnload && !backend.isNativeSessionLoaded()
+        publishState(
+            statusMessage = if (needsReload) MODEL_LOADING_STATUS_MESSAGE else "",
+            isLoading = needsReload,
+            isGenerating = true
+        )
         currentGenerationImageFilePaths = imageFilePaths
 
         generationJob = scope.launch {
             try {
+                if (needsReload) {
+                    val reloadMs = withContext(Dispatchers.IO) {
+                        backend.ensureNativeSessionLoaded()
+                    }
+                    Log.i(UNLOAD_TAG, "pre-generate reload ms=$reloadMs model=${modelDescriptor.id}")
+                    if (generationId != currentGenerationId) {
+                        return@launch
+                    }
+                    publishState(statusMessage = "", isLoading = false, isGenerating = true)
+                }
+
                 val response = withContext(Dispatchers.IO) {
                     backend.streamReply(
                         committedTurns.asModelMemoryTurns(),
@@ -323,7 +367,7 @@ class PersistentChatController(
                 streamingAssistantTurn = null
                 resetLiveMarkdownState()
                 resetGenerationTimer()
-                publishState(isGenerating = false)
+                publishState(isGenerating = false, isLoading = false)
             } catch (_: CancellationException) {
                 if (generationId == currentGenerationId) {
                     currentGenerationId = 0L
@@ -331,7 +375,7 @@ class PersistentChatController(
                 commitStoppedAssistantTurn()
                 resetLiveMarkdownState()
                 resetGenerationTimer()
-                publishState(statusMessage = "Generation stopped.", isGenerating = false)
+                publishState(statusMessage = "Generation stopped.", isGenerating = false, isLoading = false)
             } catch (e: Exception) {
                 if (generationId == currentGenerationId) {
                     currentGenerationId = 0L
@@ -341,12 +385,14 @@ class PersistentChatController(
                 resetGenerationTimer()
                 publishState(
                     statusMessage = "Error: ${e.message ?: "Unknown error."}",
-                    isGenerating = false
+                    isGenerating = false,
+                    isLoading = false
                 )
             } finally {
                 deleteTransientImageFiles(currentGenerationImageFilePaths)
                 currentGenerationImageFilePaths = emptyList()
                 generationJob = null
+                scheduleIdleUnload()
             }
         }
         return true
@@ -432,9 +478,82 @@ class PersistentChatController(
     }
 
     fun close() {
+        if (backend.supportsNativeSessionUnload) {
+            ProcessLifecycleOwner.get().lifecycle.removeObserver(appLifecycleObserver)
+        }
+        cancelIdleUnload()
+        cancelBackgroundUnload()
         generationJob?.cancel()
         runCatching { backend.close() }
         scope.cancel()
+    }
+
+    private fun scheduleIdleUnload() {
+        if (!backend.supportsNativeSessionUnload) {
+            return
+        }
+        idleUnloadJob?.cancel()
+        idleUnloadJob = scope.launch {
+            delay(IDLE_UNLOAD_DELAY_MS)
+            if (generationJob != null || _state.value.isGenerating) {
+                Log.i(UNLOAD_TAG, "skip idle unload; generating")
+                return@launch
+            }
+            performUnload("idle")
+        }
+        Log.i(
+            UNLOAD_TAG,
+            "scheduled idle unload in ${IDLE_UNLOAD_DELAY_MS}ms model=${modelDescriptor.id}"
+        )
+    }
+
+    private fun cancelIdleUnload() {
+        if (idleUnloadJob != null) {
+            Log.i(UNLOAD_TAG, "cancel idle unload model=${modelDescriptor.id}")
+        }
+        idleUnloadJob?.cancel()
+        idleUnloadJob = null
+    }
+
+    private fun scheduleBackgroundUnload() {
+        if (!backend.supportsNativeSessionUnload) {
+            return
+        }
+        backgroundUnloadJob?.cancel()
+        backgroundUnloadJob = scope.launch {
+            delay(BACKGROUND_UNLOAD_DELAY_MS)
+            if (generationJob != null || _state.value.isGenerating) {
+                Log.i(UNLOAD_TAG, "skip background unload; generating")
+                return@launch
+            }
+            performUnload("background")
+        }
+        Log.i(
+            UNLOAD_TAG,
+            "scheduled background unload in ${BACKGROUND_UNLOAD_DELAY_MS}ms model=${modelDescriptor.id}"
+        )
+    }
+
+    private fun cancelBackgroundUnload() {
+        if (backgroundUnloadJob != null) {
+            Log.i(UNLOAD_TAG, "cancel background unload model=${modelDescriptor.id}")
+        }
+        backgroundUnloadJob?.cancel()
+        backgroundUnloadJob = null
+    }
+
+    private suspend fun performUnload(reason: String) {
+        val unloaded = withContext(Dispatchers.IO) {
+            backend.unloadNativeSession(reason)
+        }
+        if (unloaded) {
+            publishState(
+                statusMessage = MODEL_UNLOADED_STATUS_MESSAGE,
+                isLoading = false,
+                isReady = true,
+                isGenerating = false
+            )
+        }
     }
 
     private suspend fun resetConversationForFreshSession() {

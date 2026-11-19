@@ -1,8 +1,12 @@
 package com.example.local_llm
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -15,16 +19,61 @@ class OnnxChatBackend(
     private lateinit var tokenizer: BpeTokenizer
     private lateinit var config: ModelConfig
     private lateinit var promptBuilder: PromptBuilder
-    private lateinit var onnxModel: OnnxModel
+    @Volatile
+    private var onnxModel: OnnxModel? = null
+    private val sessionMutex = Mutex()
     private val cancelRequested = AtomicBoolean(false)
+    private val generating = AtomicBoolean(false)
 
-    override suspend fun initialize() = withContext(Dispatchers.IO) {
-        tokenizer = BpeTokenizer(context, spec, modelFileResolver)
-        config = spec.toModelConfig(tokenizer)
-        promptBuilder = PromptBuilder(tokenizer, config)
+    override val supportsNativeSessionUnload: Boolean = true
 
-        val modelFile = modelFileResolver.resolveModelFile(spec)
-        onnxModel = OnnxModel(modelFile, config)
+    override fun isNativeSessionLoaded(): Boolean = onnxModel != null
+
+    override suspend fun initialize() {
+        withContext(Dispatchers.IO) {
+            sessionMutex.withLock {
+                tokenizer = BpeTokenizer(context, spec, modelFileResolver)
+                config = spec.toModelConfig(tokenizer)
+                promptBuilder = PromptBuilder(tokenizer, config)
+                loadSessionLocked(reason = "initialize")
+                Unit
+            }
+        }
+    }
+
+    override suspend fun unloadNativeSession(reason: String): Boolean = withContext(Dispatchers.IO) {
+        if (generating.get()) {
+            Log.i(UNLOAD_TAG, "skip unload reason=$reason model=${spec.modelName} generating=true")
+            return@withContext false
+        }
+        sessionMutex.withLock {
+            if (generating.get()) {
+                Log.i(UNLOAD_TAG, "skip unload reason=$reason model=${spec.modelName} generating=true")
+                return@withLock false
+            }
+            val model = onnxModel ?: run {
+                Log.i(UNLOAD_TAG, "skip unload reason=$reason model=${spec.modelName} already_unloaded=true")
+                return@withLock false
+            }
+            val startedAt = SystemClock.elapsedRealtime()
+            model.close()
+            onnxModel = null
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            Log.i(
+                UNLOAD_TAG,
+                "unload reason=$reason model=${spec.modelName} ms=$elapsedMs"
+            )
+            true
+        }
+    }
+
+    override suspend fun ensureNativeSessionLoaded(): Long = withContext(Dispatchers.IO) {
+        sessionMutex.withLock {
+            if (onnxModel != null) {
+                return@withLock 0L
+            }
+            loadSessionLocked(reason = "ensure")
+        }
     }
 
     override suspend fun resetConversation(
@@ -46,38 +95,47 @@ class OnnxChatBackend(
             "ONNX chat models do not support direct image input."
         }
         cancelRequested.set(false)
-        val coroutineIsActive = { isActive }
-        val isQwen3 = spec.modelName.equals("qwen3", ignoreCase = true)
+        ensureNativeSessionLoaded()
+        val model = onnxModel
+            ?: error("ONNX session missing after ensureNativeSessionLoaded()")
 
-        val systemPrompt = buildSystemPrompt(thinkingEnabled, modelInstruction)
-        val promptTokens = promptBuilder.buildPromptTokens(history, PromptIntent.QA(systemPrompt))
-        val responseBuilder = StringBuilder()
-        val streamDecoder = tokenizer.createStreamDecoder()
-        var tokenCounter = 0
+        generating.set(true)
+        try {
+            val coroutineIsActive = { isActive }
+            val isQwen3 = spec.modelName.equals("qwen3", ignoreCase = true)
 
-        onnxModel.runInferenceStreamingWithPastKV(
-            inputIds = promptTokens,
-            endTokenIds = config.eosTokenIds,
-            shouldStop = { cancelRequested.get() || !coroutineIsActive() },
-            onTokenGenerated = { tokenId ->
-                val tokenText = streamDecoder.append(tokenId)
+            val systemPrompt = buildSystemPrompt(thinkingEnabled, modelInstruction)
+            val promptTokens = promptBuilder.buildPromptTokens(history, PromptIntent.QA(systemPrompt))
+            val responseBuilder = StringBuilder()
+            val streamDecoder = tokenizer.createStreamDecoder()
+            var tokenCounter = 0
 
-                val shouldSkip = isQwen3 && tokenCounter < 4
-                if (!shouldSkip) {
-                    responseBuilder.append(tokenText)
-                    onPartial(parseBackendResponse(responseBuilder.toString(), isQwen3))
+            model.runInferenceStreamingWithPastKV(
+                inputIds = promptTokens,
+                endTokenIds = config.eosTokenIds,
+                shouldStop = { cancelRequested.get() || !coroutineIsActive() },
+                onTokenGenerated = { tokenId ->
+                    val tokenText = streamDecoder.append(tokenId)
+
+                    val shouldSkip = isQwen3 && tokenCounter < 4
+                    if (!shouldSkip) {
+                        responseBuilder.append(tokenText)
+                        onPartial(parseBackendResponse(responseBuilder.toString(), isQwen3))
+                    }
+                    tokenCounter += 1
                 }
-                tokenCounter += 1
+            )
+
+            val trailingText = streamDecoder.flush()
+            if (trailingText.isNotEmpty()) {
+                responseBuilder.append(trailingText)
+                onPartial(parseBackendResponse(responseBuilder.toString(), isQwen3))
             }
-        )
 
-        val trailingText = streamDecoder.flush()
-        if (trailingText.isNotEmpty()) {
-            responseBuilder.append(trailingText)
-            onPartial(parseBackendResponse(responseBuilder.toString(), isQwen3))
+            parseBackendResponse(responseBuilder.toString(), isQwen3)
+        } finally {
+            generating.set(false)
         }
-
-        parseBackendResponse(responseBuilder.toString(), isQwen3)
     }
 
     override fun cancelGeneration() {
@@ -85,9 +143,26 @@ class OnnxChatBackend(
     }
 
     override fun close() {
-        if (::onnxModel.isInitialized) {
-            onnxModel.close()
+        if (onnxModel != null) {
+            runCatching { onnxModel?.close() }
+            onnxModel = null
+            Log.i(UNLOAD_TAG, "close model=${spec.modelName}")
         }
+    }
+
+    private fun loadSessionLocked(reason: String): Long {
+        if (onnxModel != null) {
+            return 0L
+        }
+        val startedAt = SystemClock.elapsedRealtime()
+        val modelFile = modelFileResolver.resolveModelFile(spec)
+        onnxModel = OnnxModel(modelFile, config)
+        val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+        Log.i(
+            UNLOAD_TAG,
+            "reload reason=$reason model=${spec.modelName} path=${modelFile.absolutePath} ms=$elapsedMs"
+        )
+        return elapsedMs
     }
 
     private fun buildSystemPrompt(thinkingEnabled: Boolean, modelInstruction: String): String {
@@ -143,5 +218,9 @@ class OnnxChatBackend(
             dtype = dtype,
             IsThinkingModeAvailable = thinkingModeAvailable
         )
+    }
+
+    companion object {
+        private const val UNLOAD_TAG = "PocketLLM-Unload"
     }
 }
