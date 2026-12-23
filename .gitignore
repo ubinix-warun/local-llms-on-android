@@ -37,6 +37,11 @@ Thumbs.db
 # Local model assets
 **/app/src/main/assets/model.onnx
 **/app/src/main/assets/*.litertlm
+*.gguf
+pocket_llm_ios/Vendor/
+pocket_llm_ios/DerivedData/
+pocket_llm_ios/*.xcodeproj/xcuserdata/
+pocket_llm_ios/*.xcodeproj/project.xcworkspace/xcuserdata/
 **/.gradle-user-home-verify/
 **/.g/
 g/
